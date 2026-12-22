@@ -1,6 +1,7 @@
 import sqlite3
 from dataclasses import replace
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -58,13 +59,15 @@ async def test_resume_cancel_and_deduplicate(settings):
     photo = PhotoSize(file_id="photo", file_unique_id="photo-unique", width=10, height=10)
     await capture(settings, event(4, photo=[photo], media_group_id="album", caption="Подпись"))
     await migrate(settings.database_path)
-    _, resumed = await capture(settings, event(5, text="/start"))
+    _, warning = await capture(settings, event(5, text="/start"))
+    assert "будут удалены" in warning.text
+    _, resumed = await capture(settings, event(11, data="draft:continue:1"))
     assert "Сообщений: 2" in resumed.text
     _, duplicate_draft = await capture(settings, event(6, data="draft:info"))
     assert "KRB-0001" in duplicate_draft.text
 
     _, prompt = await capture(settings, event(7, text="/cancel"))
-    assert "Отменить черновик" in prompt.text
+    assert "Выйти из черновика" in prompt.text
     async with connect(settings.database_path) as db:
         assert await db.execute_fetchall(
             "SELECT content_type, text_content, media_group_id FROM submission_items ORDER BY position"
@@ -134,3 +137,77 @@ async def test_membership_failure_prevents_opening_a_draft(settings):
     assert "доступен участникам" in bot.send_message.await_args.args[1]
     async with connect(settings.database_path) as db:
         assert await db.execute_fetchall("SELECT count(*) FROM submissions") == [(0,)]
+
+
+@pytest.mark.asyncio
+async def test_reply_keyboard_controls_draft_without_adding_commands(settings):
+    _, menu = await capture(settings, event(1, text="/start"))
+    assert menu.keyboard.is_persistent
+    assert menu.keyboard.keyboard[0][0].text == "📰 Отправить новость"
+    _, opened = await capture(settings, event(2, text="📰 Отправить новость"))
+    assert [button.text for row in opened.keyboard.keyboard for button in row] == [
+        "Отправить", "Отменить", "В меню",
+    ]
+    await capture(settings, event(3, text="Тестовый материал"))
+    for update_id, trigger in [(4, "/menu"), (5, "В меню")]:
+        _, warning = await capture(settings, event(update_id, text=trigger))
+        assert [button.callback_data for row in warning.keyboard.inline_keyboard for button in row] == [
+            "draft:continue:1", "draft:confirm:1",
+        ]
+    _, resumed = await capture(settings, event(6, data="draft:continue:1"))
+    assert "Сообщений: 1" in resumed.text
+    _, submitted = await capture(settings, event(7, text="Отправить"))
+    assert "принят в обработку" in submitted.text
+    assert submitted.keyboard.keyboard[0][0].text == "📰 Отправить новость"
+
+    await capture(settings, event(8, text="💡 Отправить инфоповод"))
+    await capture(settings, event(9, text="Ещё один материал"))
+    await capture(settings, event(10, text="В меню"))
+    _, deleted = await capture(settings, event(11, data="draft:confirm:2"))
+    assert deleted.text == "Черновик удалён."
+    assert deleted.keyboard.is_persistent
+    async with connect(settings.database_path) as db:
+        assert await db.execute_fetchall("SELECT status FROM submissions ORDER BY id") == [
+            ("pending",), ("cancelled",),
+        ]
+        assert await db.execute_fetchall("SELECT text_content FROM submission_items") == [
+            ("Тестовый материал",),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_bank_link_requires_current_editorial_membership(settings):
+    settings = replace(
+        settings, admin_ids=frozenset({USER.id}), bank_materials_url="https://t.me/c/123/42",
+    )
+    bot = AsyncMock()
+    bot.get_chat_member.side_effect = [
+        SimpleNamespace(status="member"), SimpleNamespace(status="member"), SimpleNamespace(status="left"),
+    ]
+    bot.get_updates.side_effect = [[
+        event(1, text="/start"), event(2, text="📂 Банк материалов"), event(3, text="📂 Банк материалов"),
+    ], RuntimeError("stop polling")]
+
+    with pytest.raises(RuntimeError, match="stop polling"):
+        await poll(bot, create_dispatcher(settings), settings)
+    menu, access, denial = bot.send_message.await_args_list
+    assert "📂 Банк материалов" in {
+        button.text for row in menu.kwargs["reply_markup"].keyboard for button in row
+    }
+    assert access.kwargs["reply_markup"].inline_keyboard[0][0].url == settings.bank_materials_url
+    assert "доступен участникам" in denial.args[1]
+    assert "📂 Банк материалов" not in {
+        button.text for row in denial.kwargs["reply_markup"].keyboard for button in row
+    }
+    assert all(call.kwargs == {"chat_id": -100123, "user_id": USER.id} for call in bot.get_chat_member.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_krb_chats_button_is_in_start_keyboard_and_returns_plain_text(settings):
+    _, menu = await capture(settings, event(1, text="/start"))
+    assert any(button.text == "💬 Чаты КРБ" for row in menu.keyboard.keyboard for button in row)
+    _, wanted = await capture(settings, event(2, text="💬 Чаты КРБ"))
+    assert wanted.text == "Здесь будет информация о чатах КРБ."
+    assert wanted.keyboard is None
+    _, draft = await capture(settings, event(3, text="📰 Отправить новость"))
+    assert all(button.text != "💬 Чаты КРБ" for row in draft.keyboard.keyboard for button in row)

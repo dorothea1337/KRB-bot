@@ -21,7 +21,7 @@ from app.services.delivery import work
 def create_dispatcher(settings: Settings) -> Dispatcher:
     dispatcher = Dispatcher()
     dispatcher.include_router(create_start_router(settings.admin_ids))
-    dispatcher.include_router(create_admin_router(settings.admin_ids))
+    dispatcher.include_router(create_admin_router(settings))
     return dispatcher
 
 
@@ -30,8 +30,9 @@ async def run_bot(settings: Settings) -> None:
     async with Bot(settings.bot_token) as bot:
         loop = asyncio.get_running_loop()
         intake_lock = asyncio.Lock()
+        dispatcher = create_dispatcher(settings)
         tasks = (
-            asyncio.create_task(poll(bot, create_dispatcher(settings), settings, intake_lock)),
+            asyncio.create_task(poll(bot, dispatcher, settings, intake_lock)),
             asyncio.create_task(work(bot, settings, intake_lock)),
         )
         shutdown = loop.create_future()
@@ -47,6 +48,7 @@ async def run_bot(settings: Settings) -> None:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             shutdown.cancel()
+            await dispatcher.emit_shutdown()
 
 
 def main() -> int:

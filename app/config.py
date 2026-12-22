@@ -22,6 +22,7 @@ class Settings:
     admin_ids: frozenset[int]
     contact_admin_ids: frozenset[int]
     storage_chat_id: int
+    bank_materials_url: str | None
     news_topic_id: int
     info_topic_id: int
     system_topic_id: int
@@ -81,6 +82,17 @@ def load_settings(
         raise ConfigError("CONTACT_ADMIN_IDS: все ID должны входить в ADMIN_IDS")
 
     storage_chat_id = _integer("STORAGE_CHAT_ID", require("STORAGE_CHAT_ID"), -(2**63), -1)
+    bank_materials_url = get("BANK_MATERIALS_URL")
+    storage_id_text = str(storage_chat_id)
+    if bank_materials_url and (
+        not storage_id_text.startswith("-100")
+        or not re.fullmatch(
+            rf"https://t\.me/c/{storage_id_text[4:]}/[1-9][0-9]*(?:/[1-9][0-9]*)?",
+            bank_materials_url,
+        )
+    ):
+        raise ConfigError("BANK_MATERIALS_URL: ожидается ссылка на сообщение в STORAGE_CHAT_ID")
+
     news_topic_id = _integer("NEWS_TOPIC_ID", require("NEWS_TOPIC_ID"), 1)
     info_topic_id = _integer("INFO_TOPIC_ID", require("INFO_TOPIC_ID"), 1)
     system_topic_id = _integer("SYSTEM_TOPIC_ID", require("SYSTEM_TOPIC_ID"), 1)
@@ -142,6 +154,7 @@ def load_settings(
         admin_ids=admin_ids,
         contact_admin_ids=contact_admin_ids,
         storage_chat_id=storage_chat_id,
+        bank_materials_url=bank_materials_url or None,
         news_topic_id=news_topic_id,
         info_topic_id=info_topic_id,
         system_topic_id=system_topic_id,

@@ -11,7 +11,7 @@ from aiogram.types import Message, Update
 from app.config import Settings
 from app.database import drafts
 from app.database.connection import connect
-from app.services.intake import KINDS, command, persist_update, timestamp
+from app.services.intake import KINDS, command, key_action, persist_update, timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -29,19 +29,45 @@ async def _can_intake(bot: Bot, settings: Settings, update: Update) -> bool:
     if user.id in settings.admin_ids:
         return True
     if query and query.data not in KINDS and not (query.data or "").startswith(
-        ("draft:continue:", "draft:submit:")
+        ("draft:continue:", "draft:submit:", "draft:confirm:")
     ):
         return True
-    if not query and command(message) not in (None, "/start", "/menu"):
+    if not query and (key_action(message) or command(message)) not in (
+        None, "/start", "/menu", "/submit", "/cancel", "/bank", *KINDS,
+    ):
         return True
+    return await _is_member(bot, settings.membership_chat_id, user.id)
+
+
+async def _is_member(bot: Bot, chat_id: int | None, user_id: int) -> bool:
+    if chat_id is None:
+        return False
     try:
-        member = await bot.get_chat_member(chat_id=settings.membership_chat_id, user_id=user.id)
+        member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
     except TelegramAPIError as error:
         logger.warning("membership_check_failed %s", type(error).__name__)
         return False
     return member.status in {"creator", "administrator", "member"} or (
         member.status == "restricted" and member.is_member
     )
+
+
+async def _bank_member(bot: Bot, settings: Settings, update: Update) -> bool:
+    if not settings.bank_materials_url:
+        return False
+    query = update.callback_query
+    message = query.message if query else update.message
+    if not isinstance(message, Message) or message.chat.type != "private":
+        return False
+    user = query.from_user if query else message.from_user
+    if user is None:
+        return False
+    if query:
+        if not (query.data or "").startswith(("draft:confirm:", "draft:submit:")):
+            return False
+    elif (key_action(message) or command(message)) not in ("/start", "/menu", "/bank", "/cancel", "/submit"):
+        return False
+    return await _is_member(bot, settings.storage_chat_id, user.id)
 
 
 async def _prune(settings: Settings, now: datetime) -> None:
@@ -83,8 +109,9 @@ async def poll(
         for update in updates:
             last_update = asyncio.get_running_loop().time()
             allowed = await _can_intake(bot, settings, update)
+            bank_member = await _bank_member(bot, settings, update)
             async with intake_lock:
-                fresh, reply = await persist_update(settings, update, allowed=allowed)
+                fresh, reply = await persist_update(settings, update, allowed=allowed, bank_member=bank_member)
                 offset = update.update_id + 1
                 query = update.callback_query
                 try:
