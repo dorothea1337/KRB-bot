@@ -18,7 +18,7 @@ async def test_migrate_new_database_and_reopen(tmp_path):
 
     await migrate(path)
     async with connect(path) as db:
-        assert await db.execute_fetchall("PRAGMA user_version") == [(1,)]
+        assert await db.execute_fetchall("PRAGMA user_version") == [(2,)]
         assert await db.execute_fetchall("PRAGMA foreign_keys") == [(1,)]
         assert await db.execute_fetchall("PRAGMA journal_mode") == [("wal",)]
         assert await db.execute_fetchall("PRAGMA synchronous") == [(2,)]
