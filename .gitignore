@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local project documentation and agent instructions
+/AGENTS.md
+/AGENTS2.md
+/SPEC.md
+/PRINCIPLES.md
+/skills/
