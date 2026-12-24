@@ -20,7 +20,7 @@ from app.database.connection import connect
 from app.services.summary import summary_text
 from app.services.problems import OP_KINDS, list_problems, problem_detail
 from app.services.reconciliation import ReconciliationError, resolve, review_operation
-from app.services.export import build_exports, utc_bounds
+from app.services.export import build_contact_exports, build_exports, utc_bounds
 
 logger = logging.getLogger(__name__)
 ADMIN_MENU_CALLBACK = "admin:menu"
@@ -30,6 +30,7 @@ SUMMARY_CALLBACK = "admin:summary"
 ADMIN_MENU_TEXT = "⚙️ Админ-меню"
 ACCESS_DENIED = "Админ-меню доступно только администраторам."
 TITLES = {"news": "Новости", "info": "Инфоповоды"}
+CONTACT_EXPORT = "📊 Выгрузить рекламные контакты"
 EXPORT_BUTTONS = {"📥 Выгрузить инфоповоды": "info", "📥 Выгрузить новости": "news"}
 MODES = {"sent": "Только доставленные", "all": "Все принятые, включая ошибки"}
 PROMPTS = {
@@ -58,10 +59,11 @@ def _keyboard(*buttons: tuple[str, str]) -> InlineKeyboardMarkup:
     ])
 
 
-def _menu() -> ReplyKeyboardMarkup:
+def _menu(show_contacts: bool = False) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             *[[KeyboardButton(text=label)] for label in EXPORT_BUTTONS],
+            *([[KeyboardButton(text=CONTACT_EXPORT)]] if show_contacts else []),
             [KeyboardButton(text=SUMMARY_LABEL)],
             [KeyboardButton(text="В меню")],
         ],
@@ -102,22 +104,35 @@ def create_admin_router(settings: Settings) -> Router:
     def authorized(message: Message, user_id: int) -> bool:
         return message.chat.type == "private" and message.chat.id == user_id and user_id in settings.admin_ids
 
+    def can_export_contacts(user_id: int) -> bool:
+        return settings.contacts_enabled and user_id in settings.contact_admin_ids and user_id in settings.admin_ids
+
     async def export_and_send(message: Message, user_id: int, kind: str, mode: str, bounds) -> None:
         result = "failed"
         try:
             await _audit(settings, user_id, kind, "requested")
             with TemporaryDirectory(prefix="krb-export-") as directory:
-                paths = await asyncio.to_thread(
-                    build_exports, settings.database_path, Path(directory), kind, mode == "all", bounds,
-                    settings.timezone, settings.storage_chat_id, datetime.now(settings.timezone).date(),
-                )
+                today = datetime.now(settings.timezone).date()
+                if kind == "contacts":
+                    if not authorized(message, user_id) or not can_export_contacts(user_id):
+                        return
+                    paths = await asyncio.to_thread(
+                        build_contact_exports, settings.database_path, Path(directory), settings.timezone, today,
+                    )
+                else:
+                    paths = await asyncio.to_thread(
+                        build_exports, settings.database_path, Path(directory), kind, mode == "all", bounds,
+                        settings.timezone, settings.storage_chat_id, today,
+                    )
                 for path in paths:
-                    await message.answer_document(FSInputFile(path), reply_markup=_menu())
+                    await message.answer_document(
+                        FSInputFile(path), reply_markup=_menu(can_export_contacts(user_id)),
+                    )
             result = "sent"
         except Exception as error:
             logger.warning("export_failed %s", type(error).__name__)
             try:
-                await message.answer("Выгрузку сформировать или отправить не удалось. Попробуйте ещё раз.", reply_markup=_menu())
+                await message.answer("Выгрузку сформировать или отправить не удалось. Попробуйте ещё раз.", reply_markup=_menu(can_export_contacts(message.chat.id)))
             except TelegramAPIError:
                 logger.warning("export_error_notice_failed")
         finally:
@@ -129,7 +144,7 @@ def create_admin_router(settings: Settings) -> Router:
     async def schedule(message: Message, user_id: int, kind: str, mode: str, bounds) -> None:
         nonlocal current_export
         if current_export is not None and not current_export.done():
-            await message.answer("Другая выгрузка уже готовится. Попробуйте чуть позже.", reply_markup=_menu())
+            await message.answer("Другая выгрузка уже готовится. Попробуйте чуть позже.", reply_markup=_menu(can_export_contacts(message.chat.id)))
             return
         current_export = asyncio.create_task(export_and_send(message, user_id, kind, mode, bounds))
 
@@ -137,9 +152,16 @@ def create_admin_router(settings: Settings) -> Router:
     @router.message(F.chat.type == "private", F.text == ADMIN_MENU_LABEL, ~F.forward_origin)
     async def admin_command(message: Message) -> None:
         if message.from_user and authorized(message, message.from_user.id):
-            await message.answer(ADMIN_MENU_TEXT, reply_markup=_menu())
+            await message.answer(ADMIN_MENU_TEXT, reply_markup=_menu(can_export_contacts(message.chat.id)))
         else:
             await message.answer(ACCESS_DENIED)
+
+    @router.message(F.chat.type == "private", F.text == CONTACT_EXPORT, ~F.forward_origin)
+    async def contact_export_button(message: Message) -> None:
+        if not message.from_user or not authorized(message, message.from_user.id) or not can_export_contacts(message.chat.id):
+            await message.answer("Выгрузка рекламных контактов недоступна.")
+            return
+        await schedule(message, message.chat.id, "contacts", "active", None)
 
     @router.message(F.chat.type == "private", F.text.in_(EXPORT_BUTTONS), ~F.forward_origin)
     async def export_button(message: Message) -> None:
@@ -331,7 +353,7 @@ def create_admin_router(settings: Settings) -> Router:
             return
         await query.answer()
         if query.data == ADMIN_MENU_CALLBACK:
-            await message.answer(ADMIN_MENU_TEXT, reply_markup=_menu())
+            await message.answer(ADMIN_MENU_TEXT, reply_markup=_menu(can_export_contacts(message.chat.id)))
             return
 
         kind, *options = query.data.removeprefix("admin:export:").split(":")
@@ -382,7 +404,7 @@ def create_admin_router(settings: Settings) -> Router:
         except (ValueError, OverflowError):
             await message.answer(
                 "Укажите две даты ДД.ММ.ГГГГ по порядку, ответив на сообщение с запросом периода.",
-                reply_markup=_menu(),
+                reply_markup=_menu(can_export_contacts(message.chat.id)),
             )
             return
         kind, mode = PROMPT_KEYS[prompt.text].split(":")

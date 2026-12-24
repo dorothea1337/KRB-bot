@@ -15,7 +15,9 @@ from app.database.migrate import migrate
 from app.handlers.admin import create_admin_router
 from app.handlers.start import create_start_router
 from app.polling import poll
+from app.services.contact_notifications import notify_contacts
 from app.services.delivery import work
+from app.services.mailings import work as deliver_campaigns
 
 
 def create_dispatcher(settings: Settings) -> Dispatcher:
@@ -34,7 +36,10 @@ async def run_bot(settings: Settings) -> None:
         tasks = (
             asyncio.create_task(poll(bot, dispatcher, settings, intake_lock)),
             asyncio.create_task(work(bot, settings, intake_lock)),
+            asyncio.create_task(notify_contacts(bot, settings)),
         )
+        if settings.delivery_enabled:
+            tasks += (asyncio.create_task(deliver_campaigns(bot, settings, intake_lock)),)
         shutdown = loop.create_future()
         loop.add_signal_handler(signal.SIGTERM, lambda: shutdown.done() or shutdown.set_result(None))
         try:

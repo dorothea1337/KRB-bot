@@ -13,6 +13,7 @@ from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.cell_range import CellRange
 
+from app.database.subscribers import ACTIVE_CONTACTS
 from app.services.telegram_links import editorial_message_url
 
 MAX_MATERIALS = 10_000
@@ -198,4 +199,51 @@ def build_exports(
             write_parts(ids)
     if len(files) == 1:
         files[0] = files[0].rename(folder / f"{prefix}.xlsx")
+    return files
+
+
+def build_contact_exports(database: Path, folder: Path, zone: ZoneInfo, today: date) -> list[Path]:
+    columns = (
+        "Имя", "Username", "Telegram ID", "Телефон", "Обработка данных (МСК)",
+        "Версия согласия на обработку", "Подписка на рекламу (МСК)", "Версия согласия на рекламу",
+        "Статус подписки", "Статус Telegram",
+    )
+    files = []
+
+    def write_part(rows):
+        book = Workbook(write_only=True)
+        sheet = _sheet(book, "Рекламные контакты", columns, (32, 24, 22, 22, 30, 34, 32, 34, 24, 32))
+        for name, username, user_id, phone, processed, processing, signed, advertising, blocked in rows:
+            _append(sheet, (
+                name, f"@{username}" if username else "", str(user_id), phone,
+                _local(processed, zone), processing, _local(signed, zone), advertising,
+                "Активна", "🔴 Заблокировал бота" if blocked else "🟢 Доступен",
+            ), None)
+        sheet.auto_filter.ref = f"A1:J{len(rows) + 1}"
+        path = folder / f"contacts_{today.isoformat()}_{len(files)+1:02d}.xlsx"
+        book.save(path)
+        if path.stat().st_size <= MAX_BYTES:
+            files.append(path)
+            return
+        path.unlink()
+        if len(rows) <= 1:
+            raise ValueError("Превышен лимит размера XLSX")
+        middle = len(rows) // 2
+        write_part(rows[:middle])
+        write_part(rows[middle:])
+
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("BEGIN")
+        cursor = db.execute(
+            "WITH active AS (" + ACTIVE_CONTACTS + """)
+            SELECT active.*,coalesce(r.blocked,0)
+            FROM active LEFT JOIN campaign_audience r ON r.user_id=active.user_id
+            ORDER BY active.user_id"""
+        )
+        while rows := cursor.fetchmany(MAX_MATERIALS):
+            write_part(rows)
+        if not files:
+            write_part([])
     return files

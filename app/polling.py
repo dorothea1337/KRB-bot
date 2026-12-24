@@ -9,8 +9,10 @@ from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramR
 from aiogram.types import Message, Update
 
 from app.config import Settings
-from app.database import drafts
+from app.database import campaigns, drafts
+from app.services import campaign_editor
 from app.database.connection import connect
+from app.services.contacts import PREFIX as CONTACT_PREFIX
 from app.services.intake import KINDS, command, key_action, persist_update, timestamp
 
 logger = logging.getLogger(__name__)
@@ -29,11 +31,11 @@ async def _can_intake(bot: Bot, settings: Settings, update: Update) -> bool:
     if user.id in settings.admin_ids:
         return True
     if query and query.data not in KINDS and not (query.data or "").startswith(
-        ("draft:continue:", "draft:submit:", "draft:confirm:")
+        ("draft:continue:", "draft:submit:", "draft:confirm:", CONTACT_PREFIX)
     ):
         return True
     if not query and (key_action(message) or command(message)) not in (
-        None, "/start", "/menu", "/submit", "/cancel", "/bank", *KINDS,
+        None, "/subscribe", "/unsubscribe", "/ask_unsubscribe", "/skip_contact", "/start", "/menu", "/submit", "/cancel", "/bank", *KINDS,
     ):
         return True
     return await _is_member(bot, settings.membership_chat_id, user.id)
@@ -53,8 +55,6 @@ async def _is_member(bot: Bot, chat_id: int | None, user_id: int) -> bool:
 
 
 async def _bank_member(bot: Bot, settings: Settings, update: Update) -> bool:
-    if not settings.bank_materials_url:
-        return False
     query = update.callback_query
     message = query.message if query else update.message
     if not isinstance(message, Message) or message.chat.type != "private":
@@ -63,10 +63,15 @@ async def _bank_member(bot: Bot, settings: Settings, update: Update) -> bool:
     if user is None:
         return False
     if query:
-        if not (query.data or "").startswith(("draft:confirm:", "draft:submit:")):
+        if not (query.data or "").startswith(("draft:confirm:", "draft:submit:", CONTACT_PREFIX, campaign_editor.PREFIX, "run:")):
             return False
-    elif (key_action(message) or command(message)) not in ("/start", "/menu", "/bank", "/cancel", "/submit"):
-        return False
+    elif message.text not in campaign_editor.KEYS and not message.contact and (key_action(message) or command(message)) not in (
+        "/start", "/menu", "/bank", "/cancel", "/submit", "/skip_contact",
+        "/subscribe", "/unsubscribe", "/ask_unsubscribe", "/campaign", "/preview", "/mailings",
+    ):
+        async with connect(settings.database_path) as db:
+            if not await campaigns.find(db, user.id):
+                return False
     return await _is_member(bot, settings.storage_chat_id, user.id)
 
 
@@ -96,7 +101,7 @@ async def poll(
             offset = None
         try:
             updates = await bot.get_updates(
-                offset=offset, timeout=25, allowed_updates=["message", "callback_query"]
+                offset=offset, timeout=25, allowed_updates=["message", "callback_query", "my_chat_member"]
             )
         except TelegramRetryAfter as error:
             await asyncio.sleep(error.retry_after)
@@ -115,14 +120,31 @@ async def poll(
                 offset = update.update_id + 1
                 query = update.callback_query
                 try:
-                    if query and (query.data or "").startswith("draft:"):
-                        await bot.answer_callback_query(query.id)
+                    if query and (query.data or "").startswith(("draft:", CONTACT_PREFIX, campaign_editor.PREFIX, "run:")):
+                        try:
+                            await bot.answer_callback_query(query.id)
+                        except TelegramAPIError:
+                            logger.warning("callback_ack_failed")
                     if not fresh:
                         continue
                     if reply is not None:
                         message = query.message if query else update.message
-                        await bot.send_message(message.chat.id, reply.text, reply_markup=reply.keyboard)
-                    elif not query or not (query.data or "").startswith("draft:"):
+                        if reply.preview:
+                            try:
+                                await reply.preview.send(bot, message.chat.id)
+                            except TelegramAPIError:
+                                logger.warning("campaign_preview_failed")
+                                await bot.send_message(
+                                    message.chat.id,
+                                    "Предпросмотр не отправлен. Черновик сохранён. Повторите /preview "
+                                    "или удалите недоступное вложение.",
+                                    reply_markup=campaign_editor.recovery_keyboard(reply.keyboard),
+                                )
+                                continue
+                        await bot.send_message(
+                            message.chat.id, reply.text, reply_markup=reply.keyboard, parse_mode=reply.parse_mode,
+                        )
+                    elif not query or not (query.data or "").startswith(("draft:", CONTACT_PREFIX, campaign_editor.PREFIX, "run:")):
                         await dispatcher.feed_update(bot, update)
                 except TelegramAPIError as error:
                     logger.warning("intake_reply_failed update_id=%s %s", update.update_id, type(error).__name__)
