@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily KRB snapshot at 03:00 Moscow time
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 Europe/Moscow
+Persistent=true
+AccuracySec=1s
+Unit=krb-backup.service
+
+[Install]
+WantedBy=timers.target

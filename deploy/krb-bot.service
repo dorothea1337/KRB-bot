@@ -1,0 +1,29 @@
+[Unit]
+Description=KRB Telegram Bot
+Wants=network-online.target
+After=network-online.target
+OnFailure=krb-bot-alert.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=krbbot
+Group=krbbot
+WorkingDirectory=/opt/krb-bot
+EnvironmentFile=/opt/krb-bot/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/krb-bot/.venv/bin/python -m app.main
+Restart=on-failure
+RestartMode=direct
+RestartSec=10
+TimeoutStopSec=45
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/krb-bot/data
+
+[Install]
+WantedBy=multi-user.target
