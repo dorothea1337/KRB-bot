@@ -1,4 +1,5 @@
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -18,7 +19,7 @@ async def test_migrate_new_database_and_reopen(tmp_path):
 
     await migrate(path)
     async with connect(path) as db:
-        assert await db.execute_fetchall("PRAGMA user_version") == [(10,)]
+        assert await db.execute_fetchall("PRAGMA user_version") == [(11,)]
         assert await db.execute_fetchall("PRAGMA foreign_keys") == [(1,)]
         assert await db.execute_fetchall("PRAGMA journal_mode") == [("wal",)]
         assert await db.execute_fetchall("PRAGMA synchronous") == [(2,)]
@@ -178,3 +179,73 @@ async def test_upgrade_preserves_blocked_without_replaying_events(tmp_path, monk
     async with connect(path) as db:
         assert await db.execute_fetchall("SELECT blocked FROM campaign_audience") == [(1,)]
         assert not await db.execute_fetchall("SELECT * FROM contact_availability")
+
+
+@pytest.mark.asyncio
+async def test_storage_modes_and_reopen(tmp_path):
+    from stat import S_IMODE
+    from types import SimpleNamespace
+    from app.main import initialize_storage
+
+    data = tmp_path / "data"
+    path = data / "test.sqlite3"
+    backups = data / "backups"
+    settings = SimpleNamespace(database_path=path, backup_dir=backups)
+    await initialize_storage(settings)
+    assert S_IMODE(path.stat().st_mode) == 0o600
+    path.chmod(0o644)
+    data.chmod(0o755)
+    backups.chmod(0o755)
+    copy = backups / "sample.sqlite3"
+    copy.write_bytes(b"test")
+    copy.chmod(0o644)
+    await initialize_storage(settings)
+    assert all(S_IMODE(d.stat().st_mode) == 0o700 for d in (data, backups))
+    async with connect(path) as db:
+        await db.execute("INSERT INTO processed_updates VALUES(1,'now')")
+        for f in (path, copy, Path(str(path)+"-wal"), Path(str(path)+"-shm")):
+            assert S_IMODE(f.stat().st_mode) == 0o600
+    assert copy.read_bytes() == b"test"
+
+
+@pytest.mark.asyncio
+async def test_storage_does_not_change_shared_parent_or_follow_links(tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    await migrate(shared / "test.sqlite3")
+    assert shared.stat().st_mode & 0o777 == 0o755
+    target = tmp_path / "target"
+    target.touch(mode=0o644)
+    target.chmod(0o644)
+    link = shared / "link.sqlite3"
+    link.symlink_to(target)
+    with pytest.raises(ValueError):
+        await migrate(link)
+    assert target.stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.asyncio
+async def test_independent_numbers_after_upgrade(tmp_path):
+    from aiogram.types import User
+    from app.database.drafts import create_draft
+    from app.database.migrate import MIGRATIONS_DIR
+
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as old:
+        for script in sorted(MIGRATIONS_DIR.glob("0*.sql")):
+            if int(script.name[:3]) <= 10:
+                old.executescript(script.read_text())
+        old.execute("PRAGMA user_version=10")
+        old.execute("""INSERT INTO submissions(id,type,status,created_at,updated_at)
+                       VALUES(42,'news','sent','now','now')""")
+    old.close()
+    await migrate(path)
+    user = User(id=123, first_name="Тест", is_bot=False)
+    async with connect(path) as db:
+        assert await db.execute_fetchall("SELECT display_number FROM submissions") == [("KRB-0042",)]
+        for kind, expected in zip(("news", "info", "news", "info"),
+                                  ("KRB-Н-0001", "KRB-И-0001", "KRB-Н-0002", "KRB-И-0002"), strict=True):
+            key, number = await create_draft(db, user, kind, "2026-12-26T00:00:00Z")
+            assert number == expected
+            await db.execute("UPDATE submissions SET status='cancelled' WHERE id=?", (key,))

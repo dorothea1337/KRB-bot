@@ -45,14 +45,14 @@ class ProblemDetail:
 async def list_problems(settings: Settings, page: int) -> ProblemPage:
     async with connect(settings.database_path) as db:
         rows = await db.execute_fetchall(
-            """SELECT id, type, status FROM submissions
+            """SELECT id, type, status, display_number FROM submissions
                WHERE status IN ('failed', 'needs_review')
                ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?""",
             (PAGE_SIZE + 1, page * PAGE_SIZE),
         )
     return ProblemPage(
-        [(number, f"KRB-{number:04d} · {LABELS[kind]} · {PROBLEMS[status]}")
-         for number, kind, status in rows[:PAGE_SIZE]],
+        [(number, f"{display_number} · {LABELS[kind]} · {PROBLEMS[status]}")
+         for number, kind, status, display_number in rows[:PAGE_SIZE]],
         len(rows) > PAGE_SIZE,
     )
 
@@ -62,7 +62,7 @@ async def problem_detail(settings: Settings, submission_id: int, page: int) -> P
         await db.execute("BEGIN")
         async with db.execute(
             """SELECT type, status, last_error_code, updated_at, target_chat_id,
-                      target_thread_id, header_message_id
+                      target_thread_id, header_message_id, display_number
                FROM submissions WHERE id = ? AND status IN ('failed', 'needs_review')""",
             (submission_id,),
         ) as cursor:
@@ -75,7 +75,7 @@ async def problem_detail(settings: Settings, submission_id: int, page: int) -> P
             (submission_id, PAGE_SIZE + 1, page * PAGE_SIZE),
         )
 
-    kind, status, code, updated, chat, thread, header = problem
+    kind, status, code, updated, chat, thread, header, display_number = problem
     local = datetime.fromisoformat(updated).astimezone(settings.timezone)
     reason = REASONS.get(code, code or "Причина не записана")
     rows = []
@@ -85,7 +85,7 @@ async def problem_detail(settings: Settings, submission_id: int, page: int) -> P
             line += f"\n{REASONS.get(op_code, op_code)}"
         rows.append(line)
     header_text = (
-        f"{LABELS[kind]} · KRB-{submission_id:04d}\n{PROBLEMS[status]}\n"
+        f"{LABELS[kind]} · {display_number}\n{PROBLEMS[status]}\n"
         f"Причина: {reason}\nОбновлено: {local:%d.%m.%Y %H:%M} {local:%Z}"
     )
     details = "\n\n".join(rows) if rows else "На этой странице нет операций."

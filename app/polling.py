@@ -46,7 +46,7 @@ async def _is_member(bot: Bot, chat_id: int | None, user_id: int) -> bool:
         return False
     try:
         member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
-    except TelegramAPIError as error:
+    except (TelegramAPIError, TimeoutError) as error:
         logger.warning("membership_check_failed %s", type(error).__name__)
         return False
     return member.status in {"creator", "administrator", "member"} or (
@@ -106,7 +106,7 @@ async def poll(
         except TelegramRetryAfter as error:
             await asyncio.sleep(error.retry_after)
             continue
-        except (TelegramNetworkError, TelegramServerError) as error:
+        except (TelegramNetworkError, TelegramServerError, TimeoutError) as error:
             logger.warning("poll_retry %s", type(error).__name__)
             await asyncio.sleep(5)
             continue
@@ -120,7 +120,9 @@ async def poll(
                 offset = update.update_id + 1
                 query = update.callback_query
                 try:
-                    if query and (query.data or "").startswith(("draft:", CONTACT_PREFIX, campaign_editor.PREFIX, "run:")):
+                    if query and (reply is not None or (query.data or "").startswith(
+                        ("draft:", CONTACT_PREFIX, campaign_editor.PREFIX, "run:")
+                    )):
                         try:
                             await bot.answer_callback_query(query.id)
                         except TelegramAPIError:
@@ -146,5 +148,5 @@ async def poll(
                         )
                     elif not query or not (query.data or "").startswith(("draft:", CONTACT_PREFIX, campaign_editor.PREFIX, "run:")):
                         await dispatcher.feed_update(bot, update)
-                except TelegramAPIError as error:
+                except (TelegramAPIError, TimeoutError) as error:
                     logger.warning("intake_reply_failed update_id=%s %s", update.update_id, type(error).__name__)

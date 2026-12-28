@@ -27,6 +27,12 @@ async def cfg(tmp_path):
         "SYSTEM_TOPIC_ID": "3", "DATABASE_PATH": str(tmp_path / "test.sqlite3"),
     })
     await migrate(settings.database_path)
+    # Existing private users from before automatic audience enrollment.
+    async with connect(settings.database_path) as db:
+        await db.executemany("INSERT INTO users(telegram_id,created_at,updated_at) VALUES(?,?,?)",
+                             [(uid, NOW.isoformat(), NOW.isoformat()) for uid in [10, 20, 30]])
+        await db.execute("""INSERT INTO submissions(id,user_id,type,status,created_at,updated_at)
+            SELECT -telegram_id,telegram_id,'news','sent',created_at,updated_at FROM users""")
     return settings
 
 
@@ -86,7 +92,7 @@ async def test_edit_reopen_and_confirm_without_recipients(cfg):
     assert "закрыт" in (await step(cfg, 18, data=test)).text
     async with connect(cfg.database_path) as db:
         assert await db.execute_fetchall("SELECT state FROM campaigns") == [("tested",)]
-        assert await db.execute_fetchall("SELECT count(*) FROM submissions") == [(0,)]
+        assert await db.execute_fetchall("SELECT count(*) FROM submissions WHERE id>0") == [(0,)]
 
 
 @pytest.mark.asyncio
@@ -99,7 +105,10 @@ async def test_members_only_isolation_and_cancel(cfg):
     assert "устарела" in (await step(cfg, 6, data=button(preview, "edit"), uid=30)).text
     confirm = await step(cfg, 7, data=button(preview, "launch"))
     assert (await step(cfg, 8, data=button(confirm, "test"), member=False)).text == DENIED
-    assert "Привет" in (await step(cfg, 9, "/menu", member=False)).text
+    menu = await step(cfg, 9, "/menu", member=False)
+    assert menu.text.startswith("<b>Добро пожаловать в чат-бот Консорциума робототехники</b>")
+    assert menu.parse_mode == "HTML"
+    assert OPEN not in {button.text for row in menu.keyboard.keyboard for button in row}
     await step(cfg, 10, OPEN)
     cancel = await step(cfg, 11, CANCEL)
     resumed = await step(cfg, 12, data=button(cancel, "show"))
@@ -199,9 +208,9 @@ async def test_document_only_and_shared_limit(cfg):
     assert len(album) == 10 and album[0].caption == "Оригинал"
 
 
-def live_settings(cfg):
+def live_settings(cfg, ids=(30, 40)):
     from dataclasses import replace
-    return replace(cfg, campaign_test_ids=frozenset({20, 30, 40}), contacts_enabled=True,
+    return replace(cfg, campaign_auto_audience=False, campaign_test_ids=frozenset(ids), contacts_enabled=True,
                    contact_consent_version="test-a", ad_consent_version="test-b")
 
 
@@ -248,7 +257,7 @@ async def tick(bot, cfg, n):
 
 @pytest.mark.asyncio
 async def test_real_test_audience_repeat_skip_and_conversion(cfg):
-    cfg = live_settings(cfg)
+    cfg = live_settings(cfg, (20, 30, 40))
     await subscribe(cfg, 20, 1)
     await register(cfg, 30, 3)
     await register(cfg, 50, 5)
@@ -340,7 +349,7 @@ async def test_campaign_mixed_retry_recovery_and_timeout(cfg):
 
 @pytest.mark.asyncio
 async def test_editor_dialog_and_one_minute_after_exit(cfg):
-    cfg = live_settings(cfg)
+    cfg = live_settings(cfg, (20, 30, 40))
     await register(cfg, 20, 1)
     await register(cfg, 30, 4)
     await step(cfg, 6, "/admin", uid=10)
@@ -464,3 +473,85 @@ async def test_auto_audience_block_and_return(cfg):
     await step(cfg, 76, "/start", uid=90)
     async with connect(cfg.database_path) as db:
         assert len(await audience(db, None, timestamp(NOW))) == 1
+
+
+@pytest.mark.asyncio
+async def test_launch_refreshes_audience_and_reports_actual_counts(cfg):
+    from dataclasses import replace
+    cfg = replace(live_settings(cfg), campaign_auto_audience=True, campaign_test_ids=frozenset())
+    await register(cfg, 30, 1)
+    await step(cfg, 70, OPEN)
+    await step(cfg, 71, "Материал")
+    preview = await step(cfg, 72, SHOW)
+    confirm = await step(cfg, 73, data=button(preview, "launch"))
+    assert "момент предпросмотра" in confirm.text and "1 чел." in confirm.text
+    await subscribe(cfg, 30, 74)
+    await register(cfg, 50, 76)
+    result = await step(cfg, 78, data=button(confirm, "sendall"))
+    assert "Получателей — 2" in result.text
+    await register(cfg, 60, 79)
+    bot = fake_bot()
+    for n in (140, 141, 142):
+        await tick(bot, cfg, n)
+    status = await step(cfg, 143, data="run:view:1")
+    assert "Аудитория при запуске — 2" in status.text
+    assert "Реклама доставлена — 1" in status.text
+    assert "Приглашений отправлено — 1" in status.text
+    assert bot.send_message.await_args_list[0].args == (30, "Материал")
+    assert bot.send_message.await_args_list[1].args[0] == 50
+
+
+@pytest.mark.asyncio
+async def test_first_start_required(cfg):
+    for n, command in enumerate(("/subscribe", "/menu", OPEN, "/admin"), 1):
+        assert "/start" in (await step(cfg, n, command, uid=80)).text
+    async with connect(cfg.database_path) as db:
+        assert not await db.execute_fetchall("SELECT 1 FROM users WHERE telegram_id=80")
+    await register(cfg, 80, 10)
+    assert "Для начала работы" not in (await step(cfg, 12, "/menu", uid=80)).text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_command", ["/start", "/menu", "/cancel"])
+async def test_exit_withdrawal(cfg, exit_command):
+    cfg = live_settings(cfg)
+    await subscribe(cfg, 30, 1)
+    prompt = await step(cfg, 5, "/ask_unsubscribe", uid=30)
+    confirm = next(b.callback_data for row in prompt.keyboard.inline_keyboard
+                   for b in row if b.callback_data.startswith("contact:yes:"))
+    await step(cfg, 6, exit_command, uid=30)
+    reply = await step(cfg, 7, data=confirm, uid=30)
+    assert "устарело" in reply.text
+    async with connect(cfg.database_path) as db:
+        assert await db.execute_fetchall("SELECT is_subscribed,withdrawal_token FROM contacts") == [(1, None)]
+
+
+@pytest.mark.asyncio
+async def test_second_invite_timeout(cfg):
+    cfg = live_settings(cfg)
+    await register(cfg, 30, 1)
+    bot = fake_bot()
+    await launch(cfg, 70)
+    await tick(bot, cfg, 80)
+    await launch(cfg, 81)
+    bot.send_message.side_effect = TimeoutError()
+    await tick(bot, cfg, 90)
+    await step(cfg, 91, uid=30, contact=dict(phone_number="+10000000000", user_id=30, first_name="Тест"))
+    async with connect(cfg.database_path) as db:
+        assert await db.execute_fetchall("SELECT status FROM campaign_recipients ORDER BY id") == [
+            ("sent",), ("unknown",)]
+
+
+@pytest.mark.asyncio
+async def test_partial_delivery_report(cfg):
+    cfg = live_settings(cfg)
+    await subscribe(cfg, 30, 1)
+    await launch(cfg, 70, mixed=True)
+    bot = fake_bot()
+    bot.send_document.side_effect = TimeoutError()
+    await tick(bot, cfg, 80)
+    await tick(bot, cfg, 81)
+    status = await step(cfg, 82, data="run:view:1")
+    assert "Частично доставлено — 1" in status.text
+    assert "Реклама доставлена — 0" in status.text
+    assert bot.send_photo.await_count == 1

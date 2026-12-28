@@ -73,13 +73,20 @@ async def _validate_ids(db: aiosqlite.Connection, operation: ReviewOperation, id
 
 async def resolve(
     settings: Settings, admin_id: int, operation_id: int, attempts: int, status: str,
-    ids: list[int] | None = None,
+    ids: list[int] | None = None, *, update_id: int | None = None,
 ) -> str:
     if admin_id not in settings.admin_ids:
         raise ReconciliationError("Действие доступно только администраторам.")
     now = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
     async with connect(settings.database_path) as db:
         await db.execute("BEGIN IMMEDIATE")
+        if update_id is not None:
+            marker = await db.execute(
+                "INSERT INTO processed_updates(update_id,processed_at) VALUES(?,?) ON CONFLICT DO NOTHING",
+                (update_id, now),
+            )
+            if not marker.rowcount:
+                raise ReconciliationError("Решение уже обработано.")
         operation = await _load(db, settings, operation_id)
         if operation is None or (operation.attempts, operation.status) != (attempts, status):
             raise ReconciliationError("Состояние операции изменилось. Откройте заявку заново.")

@@ -12,7 +12,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery, ForceReply, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
-    Message, ReplyKeyboardMarkup,
+    Message, ReplyKeyboardMarkup, Update,
 )
 
 from app.config import Settings
@@ -248,7 +248,7 @@ def create_admin_router(settings: Settings) -> Router:
         await query.answer("Эта кнопка устарела. Откройте сводку снова.", show_alert=True)
 
     @router.callback_query(F.data.startswith("admin:review:"))
-    async def review_callback(query: CallbackQuery) -> None:
+    async def review_callback(query: CallbackQuery, event_update: Update) -> None:
         message = query.message
         if not isinstance(message, Message) or not authorized(message, query.from_user.id):
             await query.answer(ACCESS_DENIED, show_alert=True)
@@ -300,7 +300,7 @@ def create_admin_router(settings: Settings) -> Router:
             )
         elif action == "retry_ok":
             try:
-                result = await resolve(settings, query.from_user.id, op_id, attempts, status)
+                result = await resolve(settings, query.from_user.id, op_id, attempts, status, update_id=event_update.update_id)
             except ReconciliationError as error:
                 await query.answer(str(error), show_alert=True)
                 return
@@ -315,7 +315,7 @@ def create_admin_router(settings: Settings) -> Router:
             await query.answer("Это действие больше недоступно.", show_alert=True)
 
     @router.message(F.chat.type == "private", is_review_reply)
-    async def confirm_found(message: Message) -> None:
+    async def confirm_found(message: Message, event_update: Update) -> None:
         prompt = message.reply_to_message
         if not message.from_user or not authorized(message, message.from_user.id):
             await message.answer(ACCESS_DENIED)
@@ -333,7 +333,7 @@ def create_admin_router(settings: Settings) -> Router:
             await message.answer("Ответьте на запрос сверки положительными числовыми ID через пробел.", reply_markup=back)
             return
         try:
-            result = await resolve(settings, message.from_user.id, op_id, attempts, "ambiguous", list(map(int, values)))
+            result = await resolve(settings, message.from_user.id, op_id, attempts, "ambiguous", list(map(int, values)), update_id=event_update.update_id)
         except ReconciliationError as error:
             await message.answer(str(error), reply_markup=back)
             return

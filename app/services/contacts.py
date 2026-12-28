@@ -89,7 +89,7 @@ async def handle(
             row = await cursor.fetchone()
         if not row:
             return Step("done", "У вас нет активной подписки.")
-        return Step("confirm", "Вы действительно хотите отписаться от рекламных предложений Консорциума?",
+        return Step("confirm", "Вы действительно хотите отписаться от информационных сообщений Консорциума?",
                     f"{row[0]}:{token}")
     if data.startswith(("contact:yes:", "contact:no:")):
         async with db.execute(

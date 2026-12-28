@@ -10,7 +10,36 @@ from app.config import Settings
 from app.database.connection import connect
 
 
-async def submit(db: aiosqlite.Connection, settings: Settings, draft_id: int, owner: int, now: str) -> str:
+@dataclass(frozen=True)
+class SubmissionLimit:
+    wait: timedelta
+
+
+async def _submission_limit(
+    db: aiosqlite.Connection, settings: Settings, owner: int, now: datetime,
+) -> SubmissionLimit | None:
+    # Each window reopens when its Nth most recent accepted submission ages out.
+    # This also handles a limit lowered below the current number of submissions.
+    available = now
+    for limit, window in (
+        (settings.max_submissions_per_10_min, timedelta(minutes=10)),
+        (settings.max_submissions_per_day, timedelta(days=1)),
+    ):
+        async with db.execute(
+            """SELECT submitted_at FROM submissions
+               WHERE user_id=? AND submitted_at IS NOT NULL
+               ORDER BY submitted_at DESC LIMIT 1 OFFSET ?""",
+            (owner, limit - 1),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row:
+            available = max(available, datetime.fromisoformat(row[0]) + window)
+    return SubmissionLimit(available - now) if available > now else None
+
+
+async def submit(
+    db: aiosqlite.Connection, settings: Settings, draft_id: int, owner: int, now: str,
+) -> str | SubmissionLimit:
     async with db.execute(
         """SELECT s.status, s.type, u.full_name, u.username
            FROM submissions s JOIN users u ON u.telegram_id = s.user_id
@@ -34,6 +63,9 @@ async def submit(db: aiosqlite.Connection, settings: Settings, draft_id: int, ow
     cutoff = datetime.fromisoformat(now) - timedelta(seconds=2)
     if any(item[1] and datetime.fromisoformat(item[3]) > cutoff for item in items):
         return "album_receiving"
+    limit = await _submission_limit(db, settings, owner, datetime.fromisoformat(now))
+    if limit:
+        return limit
     thread = settings.news_topic_id if kind == "news" else settings.info_topic_id
     await db.execute(
         """UPDATE submissions SET status = 'pending', submitted_at = ?, updated_at = ?,
@@ -75,6 +107,7 @@ class Submission:
     submitted_at: str
     item_count: int
     header_id: int | None
+    display_number: str
 
 
 @dataclass(frozen=True)
@@ -92,7 +125,7 @@ async def claim(settings: Settings, now: str) -> Submission | None:
             """SELECT id, user_id, type, target_chat_id, target_thread_id, author_name,
                       author_username, submitted_at,
                       (SELECT count(*) FROM submission_items WHERE submission_id = s.id),
-                      header_message_id
+                      header_message_id, display_number
                FROM submissions s WHERE status = 'pending'
                   AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
                   AND NOT EXISTS (

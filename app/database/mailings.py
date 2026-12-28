@@ -54,7 +54,7 @@ async def consent(db, uid: int) -> int | None:
 
 
 async def mark_blocked(db, uid: int) -> None:
-    # /subscribe can precede the first /start. Record the transition in both cases.
+    # Для прежних подписчиков запись аудитории могла отсутствовать.
     await db.execute("""INSERT INTO campaign_audience(user_id)
         SELECT user_id FROM contacts WHERE user_id=? AND is_subscribed=1
         ON CONFLICT DO NOTHING""", (uid,))
@@ -124,7 +124,7 @@ async def finish_dialog(db, uid, now, was_busy, admin, previous_invite):
         await db.execute("""INSERT INTO campaign_recipients(campaign_id,user_id,kind,consent_id)
             SELECT i.campaign_id,i.user_id,'ad',? FROM campaign_recipients i
             JOIN campaign_runs r ON r.campaign_id=i.campaign_id
-            WHERE i.id=? AND i.user_id=? AND i.kind='invite' AND i.status IN ('sending','sent','unknown')
+            WHERE i.id=? AND i.user_id=? AND i.kind='invite' AND i.status='sent'
               AND r.stopped_at IS NULL AND r.expires_at>?
             ON CONFLICT DO NOTHING""", (grant, previous_invite, uid, now))
         await db.execute("""UPDATE campaign_runs SET report_status='pending',report_after=NULL
@@ -171,10 +171,15 @@ async def stats(db, cid, editor, now):
     new = await one(db, """SELECT count(*) FROM campaign_recipients a JOIN campaign_recipients i
         ON a.campaign_id=i.campaign_id AND a.user_id=i.user_id
         WHERE a.kind='ad' AND i.kind='invite' AND a.campaign_id=?""", (cid,))
+    partial = await one(db, """SELECT count(*) FROM campaign_recipients
+        WHERE campaign_id=? AND part>0 AND status NOT IN ('sent','pending','sending')""", (cid,))
     pending = total("pending", "sending")
     state = "Остановлена" if run[0] else "Выполняется" if pending else "Завершена"
+    recipients = await one(db, "SELECT count(DISTINCT user_id) FROM campaign_recipients WHERE campaign_id=?", (cid,))
     text = (f"📢 Рассылка №{cid} · {state}\n"
+            f"Аудитория при запуске — {recipients[0]} чел.\n"
             f"Реклама доставлена — {counts.get(('ad','sent'), 0)}\n"
+            f"Частично доставлено — {partial[0]}\n"
             f"Приглашений отправлено — {counts.get(('invite','sent'), 0)}\n"
             f"Подписок через приглашение — {new[0]}\nОжидают отправки — {pending}\n"
             f"Пропущено — {total('cancelled','skipped','expired')}\n"
@@ -184,6 +189,8 @@ async def stats(db, cid, editor, now):
 
 
 async def recover(db):
+    await db.execute("""UPDATE campaign_dialogs SET invitation_id=NULL WHERE invitation_id IN
+        (SELECT id FROM campaign_recipients WHERE kind='invite' AND status='sending')""")
     await db.execute("UPDATE campaign_recipients SET status='unknown' WHERE status='sending'")
     await db.execute("UPDATE campaign_runs SET report_status='failed' WHERE report_status='sending'")
 
@@ -195,7 +202,13 @@ async def claim(db, settings, now):
         p.part,p.attempts,c.editor_id,c.state,c.revision,c.body,c.entities,c.last_album_at
         FROM campaign_recipients p JOIN campaign_runs r ON r.campaign_id=p.campaign_id
         JOIN campaigns c ON c.id=p.campaign_id WHERE p.status='pending' AND r.stopped_at IS NULL
-        AND (p.retry_at IS NULL OR p.retry_at<=?) ORDER BY p.id""", (now,))
+        AND (p.retry_at IS NULL OR p.retry_at<=?) AND NOT EXISTS (SELECT 1 FROM campaign_dialogs d WHERE d.user_id=p.user_id
+            AND (d.admin_open=1 OR d.available_at>?))
+        AND NOT EXISTS (SELECT 1 FROM contacts t WHERE t.user_id=p.user_id AND t.withdrawal_token IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.user_id=p.user_id AND s.status='draft')
+        AND NOT EXISTS (SELECT 1 FROM campaigns e WHERE e.editor_id=p.user_id AND e.state NOT IN ('paused','tested'))
+        AND NOT EXISTS (SELECT 1 FROM contact_onboarding o WHERE o.user_id=p.user_id AND o.stage<>'done' AND o.token>=0)
+        ORDER BY p.id LIMIT 64""", (now, now))
     for row in rows:
         key, cid, uid, kind, grant, part, attempts, *_ = row
         current = await consent(db, uid)
@@ -207,8 +220,6 @@ async def claim(db, settings, now):
             eligible = not await one(db, "SELECT 1 FROM campaign_audience WHERE user_id=? AND blocked=1", (uid,))
         if not eligible or current != grant:
             await db.execute("UPDATE campaign_recipients SET status='skipped' WHERE id=?", (key,))
-            continue
-        if await waiting(db, uid, now):
             continue
         draft = Draft(cid, *row[7:])
         items = await media(db, draft) if kind == "ad" else []
@@ -224,8 +235,9 @@ async def claim(db, settings, now):
 async def record(db, job, status, ids, retry_at, more):
     if status == "blocked":
         await mark_blocked(db, job.user_id)
-    if job.kind == "invite" and status not in ("sent", "unknown"):
-        await db.execute("""UPDATE contact_onboarding SET stage='done'
+    if job.kind == "invite" and status != "sent":
+        if status != "unknown":
+            await db.execute("""UPDATE contact_onboarding SET stage='done'
             WHERE user_id=? AND token=? AND stage='contact'""", (job.user_id, -job.id))
         await db.execute("UPDATE campaign_dialogs SET invitation_id=NULL WHERE invitation_id=?", (job.id,))
     await db.execute("""UPDATE campaign_recipients SET status=?,retry_at=?,

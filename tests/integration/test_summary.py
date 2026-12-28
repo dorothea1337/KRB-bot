@@ -198,6 +198,8 @@ async def test_manual_confirmation_requires_new_id_then_saves_verified_result(se
     await _seed_review(settings)
     admin = User(id=10, is_bot=False, first_name="Тест")
     chat = Chat(id=10, type="private")
+    await persist_update(settings, Update(update_id=999, message=Message(
+        message_id=999, date=NOW, chat=chat, from_user=admin, text="/start")), allowed=True)
     async with Bot(settings.bot_token) as bot:
         request = AsyncMock(return_value=True)
         bot.session.make_request = request
@@ -219,6 +221,8 @@ async def test_manual_confirmation_requires_new_id_then_saves_verified_result(se
             assert await persist_update(settings, update, allowed=True) == (True, None)
             await dispatcher.feed_update(bot, update)
             assert expected in request.await_args.args[1].text
+            if update_id == 2:
+                assert await persist_update(settings, update, allowed=True) == (False, None)
 
     async with connect(settings.database_path) as db:
         assert await db.execute_fetchall("SELECT status,header_message_id FROM submissions") == [("pending", 42)]

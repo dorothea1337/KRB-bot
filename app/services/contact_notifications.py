@@ -109,7 +109,7 @@ async def process_notice(bot: Bot, settings: Settings, now: datetime | None = No
             reply = ReplyParameters(message_id=notice.reply_to, allow_sending_without_reply=False)
         message = await bot.send_message(
             chat_id=notice.chat_id, message_thread_id=notice.thread_id, text=text,
-            reply_parameters=reply, protect_content=True, disable_web_page_preview=True,
+            reply_parameters=reply, protect_content=False, disable_web_page_preview=True,
         )
         message_id = message.message_id if message.message_id > 0 else None
         status = "sent" if message_id else "unknown"
@@ -135,7 +135,7 @@ async def process_notice(bot: Bot, settings: Settings, now: datetime | None = No
     return True
 
 
-async def notify_contacts(bot: Bot, settings: Settings) -> None:
+async def notify_contacts(bot: Bot, settings: Settings, *, ready: asyncio.Event | None = None) -> None:
     async with connect(settings.database_path) as db:
         await db.execute(
             "UPDATE contact_notifications SET status='unknown' WHERE status='in_flight' AND chat_id=?",
@@ -143,5 +143,7 @@ async def notify_contacts(bot: Bot, settings: Settings) -> None:
         )
         await availability.recover(db, settings.storage_chat_id)
     while True:
+        if ready is not None:
+            await ready.wait()
         if not await process_notice(bot, settings):
             await asyncio.sleep(2)

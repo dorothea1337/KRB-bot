@@ -192,3 +192,57 @@ async def test_admin_export_keyboard_and_period_have_navigation(database):
     assert methods[0].reply_markup.keyboard[-1][0].text == "В меню"
     assert methods[1].reply_markup.inline_keyboard[-1][0].text == "Назад"
     assert methods[2].reply_markup.inline_keyboard[-1][0].text == "Назад"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["news", "info"])
+async def test_moscow_midnight_export(database, tmp_path, kind):
+    moments = [
+        "2026-12-21T20:59:59.999999Z", "2026-12-21T21:00:00.000000Z",
+        "2026-12-22T20:59:59.999999Z", "2026-12-22T21:00:00.000000Z",
+    ]
+    async with connect(database) as db:
+        await db.executemany(
+            """INSERT INTO submissions(id,type,status,created_at,updated_at,submitted_at,
+                target_chat_id,target_thread_id,header_message_id,author_name)
+                VALUES(?,?,?,'now','now',?,-100123,2,42,?)""",
+            [(i, kind, "failed" if i == 13 else "sent", moment, f"edge-{i}")
+             for i, moment in enumerate(moments, 11)],
+        )
+    for include_errors in (False, True):
+        path, = build_exports(database, tmp_path, kind, include_errors, utc_bounds(DAY, DAY, MOSCOW),
+                              MOSCOW, -100123, DAY)
+        assert path.name.startswith(kind + "_")
+        book = load_workbook(path)
+        sheet = book["Материалы"]
+        rows = [r for r in sheet.iter_rows(min_row=2) if str(r[4].value).startswith("edge-")]
+        assert [r[4].value for r in rows] == (["edge-12", "edge-13"] if include_errors else ["edge-12"])
+        assert rows[0][2].value == datetime(2026, 12, 22)
+        assert rows[0][10].hyperlink.target == "https://t.me/c/123/2/42"
+        if include_errors:
+            assert rows[0][9].value != rows[1][9].value
+        book.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["=", "+", "-", "@", "\t", "\r", "\x00", "\x01"])
+async def test_xlsx_user_prefixes(database, tmp_path, prefix):
+    value = prefix + "1+1"
+    async with connect(database) as db:
+        await db.execute("UPDATE submissions SET author_name=? WHERE id=1", (value,))
+        await db.execute("UPDATE submission_items SET text_content=?,file_name=? WHERE submission_id=1",
+                         (value, value))
+    path, = build_exports(database, tmp_path, "news", False, None, MOSCOW, -100123, DAY)
+    book = load_workbook(path)
+    expected = "�1+1" if prefix in ("\x00", "\x01") else value
+    # При разборе XML одиночный CR может нормализоваться в LF.
+    for cell in (book["Материалы"]["E2"], book["Материалы"]["G2"],
+                 book["Вложения"]["D2"], book["Вложения"]["E2"]):
+        assert cell.data_type == "s"
+        if prefix == "\r":
+            assert cell.value in ("\r1+1", "\n1+1")
+        else:
+            assert cell.value == expected
+        assert cell.hyperlink is None
+    assert all(c.data_type != "f" for sheet in book for row in sheet for c in row)
+    book.close()

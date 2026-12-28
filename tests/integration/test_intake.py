@@ -29,6 +29,11 @@ async def settings(tmp_path):
         "SYSTEM_TOPIC_ID": "3", "DATABASE_PATH": str(tmp_path / "test.sqlite3"),
     })
     await migrate(settings.database_path)
+    # Existing private users from before automatic audience enrollment.
+    async with connect(settings.database_path) as db:
+        await db.executemany("INSERT INTO users(telegram_id,created_at,updated_at) VALUES(?,?,?)",
+                             [(uid, NOW.isoformat(), NOW.isoformat()) for uid in [20]])
+        await db.execute("INSERT INTO campaign_audience(user_id) SELECT telegram_id FROM users")
     return settings
 
 
@@ -51,7 +56,7 @@ async def capture(settings, update):
 @pytest.mark.asyncio
 async def test_resume_cancel_and_deduplicate(settings):
     _, opened = await capture(settings, event(1, data="draft:news"))
-    assert "KRB-0001" in opened.text
+    assert "KRB-Н-0001" in opened.text
     material = event(2, text="Новость")
     assert (await capture(settings, material))[0]
     assert await capture(settings, material) == (False, None)
@@ -64,7 +69,7 @@ async def test_resume_cancel_and_deduplicate(settings):
     _, resumed = await capture(settings, event(11, data="draft:continue:1"))
     assert "Сообщений: 2" in resumed.text
     _, duplicate_draft = await capture(settings, event(6, data="draft:info"))
-    assert "KRB-0001" in duplicate_draft.text
+    assert "KRB-Н-0001" in duplicate_draft.text
 
     _, prompt = await capture(settings, event(7, text="/cancel"))
     assert "Выйти из черновика" in prompt.text
@@ -203,14 +208,19 @@ async def test_bank_link_requires_current_editorial_membership(settings):
 
 
 @pytest.mark.asyncio
-async def test_krb_chats_button_is_in_start_keyboard_and_returns_plain_text(settings):
+async def test_krb_chats_shows_formatted_topics_and_keeps_start_keyboard(settings):
     _, menu = await capture(settings, event(1, text="/start"))
-    assert any(button.text == "💬 Чаты КРБ" for row in menu.keyboard.keyboard for button in row)
-    _, wanted = await capture(settings, event(2, text="💬 Чаты КРБ"))
-    assert wanted.text == "Здесь будет информация о чатах КРБ."
-    assert wanted.keyboard is None
+    assert any(button.text == "💬 Чаты Консорциума" for row in menu.keyboard.keyboard for button in row)
+    _, wanted = await capture(settings, event(2, text="💬 Чаты Консорциума"))
+    assert wanted.parse_mode == "HTML"
+    assert wanted.text.startswith("<b>В чате созданы тематические ветки</b>")
+    assert "<b>General</b>" in wanted.text
+    assert "<b>Предложения от институтов развития</b>" in wanted.text
+    assert wanted.keyboard == menu.keyboard
+    _, legacy = await capture(settings, event(20, text="💬 Чаты КРБ"))
+    assert legacy.text == wanted.text and legacy.keyboard == menu.keyboard
     _, draft = await capture(settings, event(3, text="📰 Отправить новость"))
-    assert all(button.text != "💬 Чаты КРБ" for row in draft.keyboard.keyboard for button in row)
+    assert all(button.text != "💬 Чаты Консорциума" for row in draft.keyboard.keyboard for button in row)
 
 
 @pytest.mark.asyncio
@@ -226,7 +236,8 @@ async def test_voluntary_onboarding_accepts_only_own_contact_and_supports_revoca
     assert [button.text for row in offer.keyboard.keyboard for button in row] == ["Хочу получать предложения Консорциума", "Пропустить"]
     assert "Нажимая кнопку «Хочу получать предложения Консорциума»" in offer.text
     assert offer.parse_mode == "HTML"
-    assert '<a href="https://example.test/ads">получение рассылок</a>' in offer.text
+    assert '<a href="https://example.test/ads">получение информационных сообщений</a>' in offer.text
+    assert '<a href="https://example.test/privacy">Политика конфиденциальности в отношении персональных данных</a>' in offer.text
     assert '<a href="https://example.test/contact?a=1&amp;b=2">обработку персональных данных</a>' in offer.text
     _, skipped = await capture(settings, event(2, text="Пропустить"))
     assert skipped.keyboard.is_persistent
@@ -235,7 +246,7 @@ async def test_voluntary_onboarding_accepts_only_own_contact_and_supports_revoca
     _, menu = await capture(settings, event(3, text="/start"))
     assert menu.keyboard.is_persistent
     _, draft = await capture(settings, event(4, text="📰 Отправить новость"))
-    assert "KRB-0001" in draft.text
+    assert "KRB-Н-0001" in draft.text
     await capture(settings, event(41, data="draft:confirm:1"))
     _, requested = await capture(settings, event(5, text="/subscribe"))
     assert requested.keyboard.keyboard[0][0].request_contact is True
@@ -297,7 +308,8 @@ def contact_settings(settings):
 async def subscribe(settings, start=1):
     _, offer = await capture(settings, event(start, text="🔔 Подписаться"))
     assert offer.keyboard.keyboard[0][0].request_contact
-    assert "закрытой группы" in offer.text
+    assert "Редакторы пресс-службы" in offer.text
+    assert "номером телефона" in offer.text
     update = event(start + 1, contact={"phone_number": "+10000000000", "first_name": "Тест", "user_id": USER.id})
     _, accepted = await capture(settings, update)
     assert await capture(settings, update) == (False, None)
@@ -456,5 +468,115 @@ async def test_block_return_card_and_workbook(settings, tmp_path):
     await capture(settings, event(8, text="/unsubscribe"))
     assert await process_notice(bot, settings, NOW)
     assert "отписался" in bot.send_message.await_args.kwargs["text"]
+    assert bot.send_message.await_count == 4
+    assert all(call.kwargs["protect_content"] is False for call in bot.send_message.await_args_list)
     assert not await process_notice(bot, settings, NOW)
     assert sheet().max_row == 1
+
+
+@pytest.mark.asyncio
+async def test_poll_recovers_without_logging_private_data(settings, monkeypatch, caplog):
+    from aiogram.methods import GetUpdates
+    from app.services.availability import TelegramAvailability
+
+    gate = TelegramAvailability()
+    bot = AsyncMock()
+    api = AsyncMock(side_effect=[
+        TelegramNetworkError(method=GetUpdates(), message="synthetic-secret-xyz"),
+        TimeoutError("synthetic-secret-xyz"),
+        [event(1, data="draft:news"), event(2, text="synthetic-private-text")],
+        RuntimeError("stop polling"),
+    ])
+
+    async def get_updates(**kwargs):
+        return await gate(api, bot, GetUpdates(**kwargs))
+
+    bot.get_updates.side_effect = get_updates
+    delays = []
+
+    async def pause(seconds):
+        assert not gate.ready.is_set()
+        delays.append(seconds)
+
+    monkeypatch.setattr("app.polling.asyncio.sleep", pause)
+    with pytest.raises(RuntimeError, match="stop polling"):
+        await poll(bot, create_dispatcher(settings), settings)
+    assert delays == [5, 5]
+    assert gate.ready.is_set()
+    assert bot.get_updates.await_args.kwargs["offset"] == 3
+    assert "synthetic-secret-xyz" not in caplog.text
+    assert "synthetic-private-text" not in caplog.text
+    assert settings.bot_token not in caplog.text
+    async with connect(settings.database_path) as db:
+        assert await db.execute_fetchall("SELECT count(*) FROM submission_items") == [(1,)]
+
+
+@pytest.mark.asyncio
+async def test_other_user_cannot_discard_private_draft(settings):
+    await capture(settings, event(1, data="draft:news"))
+    await capture(settings, event(2, text="synthetic-private-material"))
+    forged = event(3, data="draft:confirm:1")
+    other = USER.model_copy(update={"id": 789})
+    async with connect(settings.database_path) as db:
+        await db.execute("INSERT INTO users(telegram_id,created_at,updated_at) VALUES(789,'now','now')")
+        await db.execute("INSERT INTO campaign_audience(user_id) VALUES(789)")
+    callback = forged.callback_query
+    message = callback.message.model_copy(update={"chat": Chat(id=789, type="private"), "from_user": other})
+    forged = forged.model_copy(update={"callback_query": callback.model_copy(
+        update={"from_user": other, "message": message})})
+    _, reply = await capture(settings, forged)
+    assert "synthetic-private-material" not in reply.text
+    async with connect(settings.database_path) as db:
+        assert await db.execute_fetchall("SELECT status,user_id FROM submissions") == [("draft", USER.id)]
+        assert await db.execute_fetchall("SELECT count(*) FROM submission_items") == [(1,)]
+
+
+@pytest.mark.asyncio
+async def test_revoked_contact_after_restore(settings, tmp_path):
+    from app.services.backup import backup, restore
+
+    settings = contact_settings(settings)
+    await subscribe(settings)
+    await capture(settings, event(3, text="/unsubscribe"))
+    snapshot = backup(settings.database_path, tmp_path / "backups", NOW)
+    isolated = restore(snapshot, tmp_path / "isolated")
+    async with connect(isolated) as db:
+        assert await db.execute_fetchall("SELECT phone,is_subscribed FROM contacts") == [(None, 0)]
+        assert await db.execute_fetchall(
+            "SELECT purpose FROM consent_events WHERE action='revoked' ORDER BY purpose"
+        ) == [("advertising",), ("contact_processing",)]
+
+
+@pytest.mark.asyncio
+async def test_material_help_button_and_command_preserve_draft(settings):
+    _, guide = await capture(settings, event(1, text="❓ Помощь"))
+    assert guide.parse_mode == "HTML"
+    assert len(guide.text.encode("utf-16-le")) // 2 <= 4096
+    assert "Отправить новость" in guide.text and "Отправить инфоповод" in guide.text
+    assert "<blockquote>" in guide.text and "Если что-то пошло не так" in guide.text
+    await capture(settings, event(2, data="draft:news"))
+    await capture(settings, event(3, text="Тест"))
+    _, command = await capture(settings, event(4, text="/help"))
+    assert command.text == guide.text and command.parse_mode == "HTML"
+    async with connect(settings.database_path) as db:
+        assert await db.execute_fetchall("SELECT status FROM submissions") == [("draft",)]
+        assert await db.execute_fetchall("SELECT text_content FROM submission_items") == [("Тест",)]
+
+
+@pytest.mark.asyncio
+async def test_bank_link_hidden_when_membership_api_fails(settings):
+    settings = replace(settings, admin_ids=frozenset({USER.id}), bank_materials_url="https://t.me/c/123/42")
+    bot = AsyncMock()
+    bot.get_chat_member.side_effect = TelegramNetworkError(
+        method=GetChatMember(chat_id=-100123, user_id=USER.id), message="offline",
+    )
+    bot.get_updates.side_effect = [[event(1, text="/start"), event(2, text="📂 Банк материалов")],
+                                   RuntimeError("stop polling")]
+    with pytest.raises(RuntimeError, match="stop polling"):
+        await poll(bot, create_dispatcher(settings), settings)
+    assert bot.get_chat_member.await_count == 2
+    menu, denial = bot.send_message.await_args_list
+    assert "доступен участникам" in denial.args[1]
+    for reply in (menu, denial):
+        assert settings.bank_materials_url not in str(reply)
+        assert "📂 Банк материалов" not in str(reply.kwargs["reply_markup"])

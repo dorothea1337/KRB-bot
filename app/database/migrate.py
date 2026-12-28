@@ -5,6 +5,7 @@ from pathlib import Path
 from sqlite3 import complete_statement
 
 from app.database.connection import connect
+from app.database.permissions import prepare_database
 
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
 
@@ -26,7 +27,7 @@ async def migrate(path: Path) -> None:
     if not versions or versions != list(range(1, len(versions) + 1)):
         raise ValueError("Миграции SQLite должны быть пронумерованы подряд, начиная с 001")
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    prepare_database(path)
     async with connect(path) as db:
         await db.execute("BEGIN IMMEDIATE")
         try:

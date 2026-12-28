@@ -9,14 +9,14 @@ from aiogram.types import (
 
 async def find_draft(db: aiosqlite.Connection, user_id: int):
     async with db.execute(
-        """SELECT id, type, (SELECT count(*) FROM submission_items WHERE submission_id = s.id)
+        """SELECT id, type, display_number, (SELECT count(*) FROM submission_items WHERE submission_id = s.id)
            FROM submissions AS s WHERE user_id = ? AND status = 'draft'""",
         (user_id,),
     ) as cursor:
         return await cursor.fetchone()
 
 
-async def create_draft(db: aiosqlite.Connection, user: User, kind: str, now: str) -> int:
+async def create_draft(db: aiosqlite.Connection, user: User, kind: str, now: str) -> tuple[int, str]:
     await db.execute(
         """INSERT INTO users (telegram_id, username, full_name, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?)
@@ -26,12 +26,13 @@ async def create_draft(db: aiosqlite.Connection, user: User, kind: str, now: str
         (user.id, user.username, user.full_name, now, now),
     )
     async with db.execute(
-        """INSERT INTO submissions (user_id, type, created_at, updated_at)
-           VALUES (?, ?, ?, ?) RETURNING id""",
-        (user.id, kind, now, now),
+        """INSERT INTO submissions (user_id, type, created_at, updated_at, series_number)
+           SELECT ?, ?, ?, ?, coalesce(max(series_number), 0) + 1 FROM submissions
+           WHERE type = ? RETURNING id, display_number""",
+        (user.id, kind, now, now, kind),
     ) as cursor:
-        (draft_id,) = await cursor.fetchone()
-        return draft_id
+        draft_id, number = await cursor.fetchone()
+        return draft_id, number
 
 
 def _forward_origin(message: Message) -> tuple:

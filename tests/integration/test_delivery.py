@@ -26,6 +26,11 @@ async def settings(tmp_path):
         "SYSTEM_TOPIC_ID": "3", "DATABASE_PATH": str(tmp_path / "test.sqlite3"),
     })
     await migrate(settings.database_path)
+    # Existing private users from before automatic audience enrollment.
+    async with connect(settings.database_path) as db:
+        await db.executemany("INSERT INTO users(telegram_id,created_at,updated_at) VALUES(?,?,?)",
+                             [(uid, NOW.isoformat(), NOW.isoformat()) for uid in [20, 21, 31]])
+        await db.execute("INSERT INTO campaign_audience(user_id) SELECT telegram_id FROM users")
     return settings
 
 
@@ -55,7 +60,8 @@ async def send_queued(settings, bot):
 async def test_submit_and_deliver_text(settings, kind, thread):
     await act(settings, 1, button=f"draft:{kind}")
     assert "хотя бы одно" in (await act(settings, 2, button="draft:submit:1")).text
-    await act(settings, 3, text="Проверка")
+    article = "Проверка https://example.test/news"
+    await act(settings, 3, text=article, entities=[{"type": "url", "offset": 9, "length": len(article) - 9}])
     assert "недоступен" in (await act(settings, 4, user_id=21, button="draft:submit:1")).text
     assert "принят в обработку" in (await act(settings, 5, button="draft:submit:1")).text
     assert "ожидает" in (await act(settings, 6, button="draft:submit:1")).text
@@ -73,6 +79,7 @@ async def test_submit_and_deliver_text(settings, kind, thread):
     async with connect(settings.database_path) as db:
         assert await db.execute_fetchall("SELECT status, header_message_id FROM submissions") == [("sent", 100)]
         assert await db.execute_fetchall("SELECT target_message_id FROM submission_items") == [(101,)]
+        assert await db.execute_fetchall("SELECT text_content FROM submission_items") == [(article,)]
         assert await db.execute_fetchall("SELECT count(*) FROM delivery_ops") == [(2,)]
 
 
@@ -112,14 +119,15 @@ async def test_album_is_copied_as_one_operation(settings, partial):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error_type,expected", [(TelegramBadRequest, "failed"), (TelegramNetworkError, "needs_review")])
+@pytest.mark.parametrize("error_type,expected", [(TelegramBadRequest, "failed"), (TelegramNetworkError, "needs_review"),
+                                                 (TimeoutError, "needs_review")])
 async def test_delivery_failure_keeps_confirmed_header(settings, error_type, expected):
     await act(settings, 1, button="draft:news")
     await act(settings, 2, text="Новость")
     await act(settings, 3, button="draft:submit:1")
     bot = AsyncMock()
     bot.send_message.return_value = SimpleNamespace(message_id=100)
-    bot.copy_message.side_effect = error_type(
+    bot.copy_message.side_effect = TimeoutError() if error_type is TimeoutError else error_type(
         method=CopyMessage(chat_id=-100123, from_chat_id=20, message_id=2), message="test",
     )
     await send_queued(settings, bot)
@@ -279,3 +287,156 @@ async def test_delivery_preserves_available_forward_sources(settings):
             ("hidden_user", "Видимое имя", None, None, None),
             (None, None, None, None, None),
         ]
+
+
+@pytest.mark.asyncio
+async def test_submission_rate_across_types_and_restart(settings):
+    for i in range(6):
+        await act(settings, 3*i+1, button="draft:info" if i % 2 else "draft:news")
+        await act(settings, 3*i+2, text="Сохранить")
+        response = await act(settings, 3*i+3, text="Отправить")
+        if i < 5:
+            assert "принят в обработку" in response.text
+    assert "через 10 мин" in response.text and "Черновик сохранён" in response.text
+    assert "ожидает" in (await act(settings, 19, button="draft:submit:1")).text
+    await migrate(settings.database_path)
+    await act(settings, 20, user_id=31, button="draft:news")
+    await act(settings, 21, user_id=31, text="Другой автор")
+    assert "принят в обработку" in (await act(settings, 22, user_id=31, text="/submit")).text
+    boundary = NOW + timedelta(minutes=10)
+    retry = await act(settings, 23, button="draft:submit:6", now=boundary-timedelta(microseconds=1))
+    assert "через 1 с" in retry.text
+    async with connect(settings.database_path) as db:
+        assert await db.execute_fetchall("SELECT status FROM submissions WHERE id=6") == [("draft",)]
+        assert await db.execute_fetchall("SELECT text_content FROM submission_items WHERE submission_id=6") == [("Сохранить",)]
+        assert not await db.execute_fetchall("SELECT 1 FROM delivery_ops WHERE submission_id=6")
+    assert "принят в обработку" in (await act(settings, 24, text="/submit", now=boundary)).text
+
+
+@pytest.mark.asyncio
+async def test_rolling_day_limit_uses_later_deadline(settings):
+    from dataclasses import replace
+    settings = replace(settings, max_submissions_per_10_min=2, max_submissions_per_day=2)
+    for i in range(3):
+        await act(settings, 3*i+1, button="draft:news")
+        await act(settings, 3*i+2, text="Данные")
+        result = await act(settings, 3*i+3, text="/submit")
+    assert "через 24 ч" in result.text
+    boundary = NOW + timedelta(hours=24)
+    assert "через 1 мин" in (await act(settings, 10, text="/submit", now=boundary-timedelta(minutes=1))).text
+    assert "принят в обработку" in (await act(settings, 11, text="/submit", now=boundary)).text
+
+
+@pytest.mark.asyncio
+async def test_outage_holds_next_submission_until_poll_recovers(settings):
+    import asyncio
+    from aiogram import Bot
+    from aiogram.methods import GetUpdates, SendMessage
+    from app.services.availability import TelegramAvailability
+    from app.services.delivery import work
+
+    for idx, uid in enumerate((20, 21), 1):
+        await act(settings, idx * 3, user_id=uid, button="draft:news")
+        await act(settings, idx * 3 + 1, user_id=uid, text="Проверка")
+        await act(settings, idx * 3 + 2, user_id=uid, button=f"draft:submit:{idx}")
+
+    gate = TelegramAvailability()
+    first_done = asyncio.Event()
+    second_done = asyncio.Event()
+    headers = []
+
+    async def api(bot, method, **kwargs):
+        if isinstance(method, GetUpdates):
+            return []
+        if isinstance(method, SendMessage):
+            if method.chat_id == settings.storage_chat_id:
+                headers.append(method.text.splitlines()[0])
+                if len(headers) == 1:
+                    raise TelegramNetworkError(method=method, message="offline")
+            elif method.chat_id == 20:
+                first_done.set()
+            elif method.chat_id == 21:
+                second_done.set()
+        return SimpleNamespace(message_id=100)
+
+    async with Bot(settings.bot_token) as bot:
+        bot.session.make_request = api
+        bot.session.middleware(gate)
+        worker = asyncio.create_task(work(bot, settings, asyncio.Lock(), ready=gate.ready))
+        try:
+            await asyncio.wait_for(first_done.wait(), 5)
+            assert not gate.ready.is_set()
+            async with connect(settings.database_path) as db:
+                assert await db.execute_fetchall("SELECT status FROM submissions ORDER BY id") == [
+                    ("needs_review",), ("pending",)]
+            await bot.get_updates()
+            await asyncio.wait_for(second_done.wait(), 5)
+            assert headers == ["📰 Новость · KRB-Н-0001", "📰 Новость · KRB-Н-0002"]
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_restore_interrupted_copy(settings, tmp_path):
+    from dataclasses import replace
+    from app.services.backup import backup, restore
+
+    await act(settings, 1, button="draft:news")
+    await act(settings, 2, text="Проверка восстановления")
+    await act(settings, 3, button="draft:submit:1")
+    now = timestamp(NOW)
+    job = await queue.claim(settings, now)
+    header = await queue.begin_operation(settings, job.id, now)
+    await queue.record_result(settings, job, header, now, [100])
+    await queue.begin_operation(settings, job.id, now)
+    snapshot = backup(settings.database_path, tmp_path / "backups", NOW)
+    recovered = replace(settings, database_path=restore(snapshot, tmp_path / "isolated"))
+    await queue.recover(recovered, now)
+    assert await queue.claim(recovered, now) is None
+    async with connect(recovered.database_path) as db:
+        assert await db.execute_fetchall("SELECT status,header_message_id FROM submissions") == [
+            ("needs_review", 100)]
+        assert await db.execute_fetchall("SELECT text_content FROM submission_items") == [
+            ("Проверка восстановления",)]
+    async with connect(settings.database_path) as db:
+        assert await db.execute_fetchall("SELECT status FROM submissions") == [("sending",)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    {"location": {"latitude": 1.0, "longitude": 2.0}},
+    {"text": "Материал с защитой", "has_protected_content": True},
+])
+async def test_rejected_input_keeps_draft_empty(settings, payload):
+    await act(settings, 1, button="draft:info")
+    reply = await act(settings, 2, **payload)
+    assert "нельзя принять" in reply.text
+    assert "хотя бы одно" in (await act(settings, 3, button="draft:submit:1")).text
+    assert await queue.claim(settings, timestamp(NOW)) is None
+    async with connect(settings.database_path) as db:
+        assert await db.execute_fetchall("SELECT count(*) FROM submission_items") == [(0,)]
+
+
+@pytest.mark.asyncio
+async def test_mixed_info_topic_order(settings):
+    await act(settings, 1, button="draft:info")
+    await act(settings, 2, text="Тестовый инфоповод")
+    await act(settings, 3, photo=[PhotoSize(file_id="photo", file_unique_id="p", width=10, height=10)])
+    await act(settings, 4, document=dict(file_id="pdf", file_unique_id="d", file_name="test.pdf",
+                                         mime_type="application/pdf"))
+    await act(settings, 5, video=dict(file_id="video", file_unique_id="v", width=10, height=10, duration=2))
+    await act(settings, 6, button="draft:submit:1")
+    bot = AsyncMock()
+    bot.send_message.return_value = SimpleNamespace(message_id=100)
+    bot.copy_message.side_effect = [SimpleNamespace(message_id=i) for i in range(101, 105)]
+    await send_queued(settings, bot)
+    assert [call.kwargs["message_id"] for call in bot.copy_message.await_args_list] == [2, 3, 4, 5]
+    assert all(call.kwargs["message_thread_id"] == 2 and call.kwargs["reply_parameters"].message_id == 100
+               for call in bot.copy_message.await_args_list)
+    assert sum("message_thread_id" in call.kwargs for call in bot.send_message.await_args_list) == 1
+    async with connect(settings.database_path) as db:
+        assert await db.execute_fetchall(
+            "SELECT content_type,target_message_id FROM submission_items ORDER BY position"
+        ) == [("text", 101), ("photo", 102), ("document", 103), ("video", 104)]
+        assert await db.execute_fetchall("SELECT status FROM submissions") == [("sent",)]

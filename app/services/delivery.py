@@ -49,7 +49,7 @@ async def _header(job: queue.Submission, settings: Settings) -> str:
         author += f" (@{job.author_username})"
     sources = await _source_lines(settings, job.id)
     return (
-        f"{title} · KRB-{job.id:04d}\n"
+        f"{title} · {job.display_number}\n"
         f"Получено: {submitted:%d.%m.%Y %H:%M} {submitted:%Z}\n"
         f"Автор: {author}\n{sources}Сообщений: {job.item_count}\nТекст и вложения ниже."
     )
@@ -77,8 +77,8 @@ async def _send(
 
 async def _notify(bot: Bot, job: queue.Submission, text: str) -> None:
     try:
-        await bot.send_message(job.user_id, f"Материал № KRB-{job.id:04d} {text}")
-    except TelegramAPIError as error:
+        await bot.send_message(job.user_id, f"Материал № {job.display_number} {text}")
+    except (TelegramAPIError, TimeoutError) as error:
         logger.warning("delivery_notification_failed submission_id=%s %s", job.id, type(error).__name__)
 
 
@@ -104,7 +104,7 @@ async def deliver(bot: Bot, settings: Settings, job: queue.Submission) -> None:
                     failure = ("failed", "failed", type(error).__name__)
             except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound) as error:
                 failure = ("failed", "failed", type(error).__name__)
-            except TelegramAPIError as error:
+            except (TelegramAPIError, TimeoutError) as error:
                 failure = ("ambiguous", "needs_review", type(error).__name__)
             else:
                 expected = 1 if op.kind == "header" else len(op.items)
@@ -126,9 +126,11 @@ async def deliver(bot: Bot, settings: Settings, job: queue.Submission) -> None:
         await _notify(bot, job, "передан редакции. Спасибо!")
 
 
-async def work(bot: Bot, settings: Settings, intake_lock: asyncio.Lock) -> None:
+async def work(bot: Bot, settings: Settings, intake_lock: asyncio.Lock, *, ready: asyncio.Event | None = None) -> None:
     await queue.recover(settings, _now())
     while True:
+        if ready is not None:
+            await ready.wait()
         async with intake_lock:
             job = await queue.claim(settings, _now())
         if job is None:

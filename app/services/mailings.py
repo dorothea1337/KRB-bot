@@ -93,9 +93,11 @@ async def _deliver(bot, settings, job, now):
         await db.commit()
 
 
-async def work(bot: Bot, settings: Settings, lock: asyncio.Lock) -> None:
+async def work(bot: Bot, settings: Settings, lock: asyncio.Lock, *, ready: asyncio.Event | None = None) -> None:
     async with connect(settings.database_path) as db:
         await repo.recover(db)
     while True:
+        if ready is not None:
+            await ready.wait()
         await process_one(bot, settings, timestamp(datetime.now(timezone.utc)), lock)
         await asyncio.sleep(1)

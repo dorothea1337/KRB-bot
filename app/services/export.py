@@ -98,8 +98,8 @@ def _chunks(value: str):
 
 def _write_book(db, path, ids, zone, bank_id) -> bool:
     book = Workbook(write_only=True)
-    material = _sheet(book, "Материалы", MATERIAL_COLUMNS, (14, 14, 22, 22, 24, 21, 65, 17, 26, 22, 38, 40))
-    attachments = _sheet(book, "Вложения", ITEM_COLUMNS, (14, 12, 16, 65, 30, 38, 40))
+    material = _sheet(book, "Материалы", MATERIAL_COLUMNS, (19, 14, 22, 22, 24, 21, 65, 17, 26, 22, 38, 40))
+    attachments = _sheet(book, "Вложения", ITEM_COLUMNS, (19, 12, 16, 65, 30, 38, 40))
     material_count = attachment_count = 1
     for submission_id in ids:
         row = db.execute("SELECT * FROM submissions WHERE id = ?", (submission_id,)).fetchone()
@@ -115,7 +115,7 @@ def _write_book(db, path, ids, zone, bank_id) -> bool:
                WHERE i.submission_id = ? ORDER BY i.position""",
             (submission_id,),
         ).fetchall()
-        number = f"KRB-{submission_id:04d}"
+        number = row["display_number"]
         texts = _chunks("\n\n".join(item["text_content"] for item in items if item["text_content"]))
         sources = _chunks("\n".join(dict.fromkeys(source for item in items if (source := _source(item)))))
         for index in range(max(len(texts), len(sources))):
